@@ -794,8 +794,8 @@ void test_gufo_argv() {
     rerank_info.labels = {"reranking"};
     rerank_info.resolved_paths["main"] = "/nonexistent/reranker";
     lemon::backends::gufo::ops()->populate_metadata(rerank_info, {});
-    check("gufo takes a reranker directory as a model, not as a GGUF",
-          rerank_info.gguf.architecture.empty() && rerank_info.max_context_window == 8192);
+    check("gufo caps a reranker's context at its pair limit",
+          rerank_info.max_context_window == 8192);
     const std::string own_head = join(lemon::backends::gufo::build_server_argv(
         "m", "t.gguf", "", "", "mtp", 0, "127.0.0.1", 1, ""));
     check("gufo drafts with the target's own MTP head when it has no MTP draft",

@@ -1727,7 +1727,7 @@
         "labels": [
             "reranking"
         ],
-        "size": 1.22
+        "size": 1.21
     },
     "Devstral-Small-2507-GGUF": {
         "checkpoint": "mistralai/Devstral-Small-2507_gguf:Q4_K_M",

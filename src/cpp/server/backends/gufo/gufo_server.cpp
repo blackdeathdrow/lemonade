@@ -35,30 +35,6 @@ constexpr const char* kBackend = "rocm";
 // gufo serve rerank caps one query/document pair, prompt included, at 8k tokens.
 constexpr int kRerankPairTokenLimit = 8192;
 
-std::vector<std::string> model_directory_files(const std::string& directory) {
-    std::vector<std::string> files;
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(
-             utils::path_from_utf8(directory), ec)) {
-        if (ec) break;
-        if (entry.is_regular_file(ec)) {
-            files.push_back(utils::path_to_utf8(entry.path()));
-        }
-    }
-    return files;
-}
-
-// gufo reads a reranker from a model directory; a checkpoint naming one file
-// still hands it the directory that file lives in.
-std::string rerank_model_dir(const std::string& path) {
-    if (path.empty()) return path;
-    const auto resolved = utils::path_from_utf8(path);
-    std::error_code ec;
-    return std::filesystem::is_regular_file(resolved, ec)
-               ? utils::path_to_utf8(resolved.parent_path())
-               : path;
-}
-
 // Each speculative mode takes its draft through its own flag.
 const std::map<std::string, std::string>& draft_flags() {
     static const std::map<std::string, std::string> kFlags = {
@@ -76,7 +52,6 @@ public:
     // --speculative mtp without --mtp-model. So the mtp label that load() acts on
     // comes from the registry, never from the GGUF.
     void populate_metadata(ModelInfo& info, const BackendOpsContext& ctx) const override {
-        // A reranker ships as a safetensors model directory, not a GGUF.
         if (info.type == ModelType::RERANKING) {
             info.max_context_window = kRerankPairTokenLimit;
             return;
@@ -92,7 +67,7 @@ public:
     std::string resolve_checkpoint_path(const ModelInfo& info,
                                         const CheckpointResolveContext& ctx) const override {
         if (info.type == ModelType::RERANKING) {
-            return rerank_model_dir(BackendOps::resolve_checkpoint_path(info, ctx));
+            return BackendOps::resolve_checkpoint_path(info, ctx);
         }
         return llamacpp::ops()->resolve_checkpoint_path(info, ctx);
     }
@@ -243,7 +218,8 @@ void GufoServer::load(const std::string& model_name, const ModelInfo& model_info
 
     backend_manager_->install_backend(gufo::descriptor.recipe, kBackend);
 
-    if (model_info.type == ModelType::RERANKING) {
+    reranker_ = model_info.type == ModelType::RERANKING;
+    if (reranker_) {
         load_rerank(model_name, model_info, options);
         return;
     }
@@ -363,7 +339,7 @@ void GufoServer::load_rerank(const std::string& model_name, const ModelInfo& mod
                                           container ? "0.0.0.0" : "127.0.0.1", port_,
                                           gufo_args);
     if (container) {
-        command.model_files = model_directory_files(model_dir);
+        command.model_files = {model_dir};
     }
     command.port = port_;
     command.ready_endpoint = "/ready";
@@ -386,6 +362,10 @@ void GufoServer::unload() {
 }
 
 json GufoServer::reranking(const json& request) {
+    if (!reranker_) {
+        return ErrorResponse::from_exception(UnsupportedOperationException(
+            "Reranking", "gufo model '" + get_model_name() + "', which is not a reranker"));
+    }
     return forward_request("/v1/rerank", with_served_model_name(request));
 }
 

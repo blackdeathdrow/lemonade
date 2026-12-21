@@ -27,6 +27,8 @@ public:
 private:
     void load_rerank(const std::string& model_name, const ModelInfo& model_info,
                      const RecipeOptions& options);
+
+    bool reranker_ = false;
 };
 
 namespace gufo {
