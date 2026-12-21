@@ -15,10 +15,12 @@
 #include "lemon/model_types.h"
 #include "lemon/utils/custom_args.h"
 #include "lemon/utils/http_client.h"
+#include "lemon/utils/path_utils.h"
 
 #include <lemon/utils/aixlog.hpp>
 
 #include <algorithm>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -29,6 +31,33 @@ namespace backends {
 namespace {
 
 constexpr const char* kBackend = "rocm";
+
+// gufo serve rerank caps one query/document pair, prompt included, at 8k tokens.
+constexpr int kRerankPairTokenLimit = 8192;
+
+std::vector<std::string> model_directory_files(const std::string& directory) {
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             utils::path_from_utf8(directory), ec)) {
+        if (ec) break;
+        if (entry.is_regular_file(ec)) {
+            files.push_back(utils::path_to_utf8(entry.path()));
+        }
+    }
+    return files;
+}
+
+// gufo reads a reranker from a model directory; a checkpoint naming one file
+// still hands it the directory that file lives in.
+std::string rerank_model_dir(const std::string& path) {
+    if (path.empty()) return path;
+    const auto resolved = utils::path_from_utf8(path);
+    std::error_code ec;
+    return std::filesystem::is_regular_file(resolved, ec)
+               ? utils::path_to_utf8(resolved.parent_path())
+               : path;
+}
 
 // Each speculative mode takes its draft through its own flag.
 const std::map<std::string, std::string>& draft_flags() {
@@ -47,6 +76,11 @@ public:
     // --speculative mtp without --mtp-model. So the mtp label that load() acts on
     // comes from the registry, never from the GGUF.
     void populate_metadata(ModelInfo& info, const BackendOpsContext& ctx) const override {
+        // A reranker ships as a safetensors model directory, not a GGUF.
+        if (info.type == ModelType::RERANKING) {
+            info.max_context_window = kRerankPairTokenLimit;
+            return;
+        }
         const bool declared_mtp = has_label(info.labels, "mtp");
         llamacpp::ops()->populate_metadata(info, ctx);
         if (!declared_mtp) {
@@ -57,6 +91,9 @@ public:
 
     std::string resolve_checkpoint_path(const ModelInfo& info,
                                         const CheckpointResolveContext& ctx) const override {
+        if (info.type == ModelType::RERANKING) {
+            return rerank_model_dir(BackendOps::resolve_checkpoint_path(info, ctx));
+        }
         return llamacpp::ops()->resolve_checkpoint_path(info, ctx);
     }
 
@@ -111,6 +148,21 @@ std::string installed_version(const std::string& file_version, const std::string
     return follows_pin && file_version == release_tag(pin) ? pin : file_version;
 }
 
+namespace {
+
+void append_custom_args(std::vector<std::string>& argv, const std::string& gufo_args) {
+    if (gufo_args.empty()) return;
+    const std::string validation_error =
+        utils::validate_custom_args(gufo_args, reserved_custom_arg_flags());
+    if (!validation_error.empty()) {
+        throw std::invalid_argument("Invalid custom gufo arguments:\n" + validation_error);
+    }
+    const std::vector<std::string> custom_args = utils::parse_custom_args(gufo_args);
+    argv.insert(argv.end(), custom_args.begin(), custom_args.end());
+}
+
+}  // namespace
+
 std::vector<std::string> build_server_argv(const std::string& model_name,
                                            const std::string& gguf_path,
                                            const std::string& mmproj_path,
@@ -140,15 +192,23 @@ std::vector<std::string> build_server_argv(const std::string& model_name,
         argv.insert(argv.end(), {draft_flags().at(speculative), draft_path});
     }
 
-    if (!gufo_args.empty()) {
-        const std::string validation_error =
-            utils::validate_custom_args(gufo_args, reserved_custom_arg_flags());
-        if (!validation_error.empty()) {
-            throw std::invalid_argument("Invalid custom gufo arguments:\n" + validation_error);
-        }
-        const std::vector<std::string> custom_args = utils::parse_custom_args(gufo_args);
-        argv.insert(argv.end(), custom_args.begin(), custom_args.end());
-    }
+    append_custom_args(argv, gufo_args);
+    return argv;
+}
+
+std::vector<std::string> build_rerank_argv(const std::string& model_name,
+                                          const std::string& model_dir,
+                                          const std::string& host,
+                                          int port,
+                                          const std::string& gufo_args) {
+    std::vector<std::string> argv = {
+        "serve", "rerank",
+        "--model", model_dir,
+        "--served-model-name", model_name,
+        "--host", host,
+        "--port", std::to_string(port),
+    };
+    append_custom_args(argv, gufo_args);
     return argv;
 }
 
@@ -182,6 +242,11 @@ void GufoServer::load(const std::string& model_name, const ModelInfo& model_info
     LOG(INFO, "Gufo") << "Loading model: " << model_name << std::endl;
 
     backend_manager_->install_backend(gufo::descriptor.recipe, kBackend);
+
+    if (model_info.type == ModelType::RERANKING) {
+        load_rerank(model_name, model_info, options);
+        return;
+    }
 
     const std::string gguf_path = model_info.resolved_path();
     if (gguf_path.empty()) {
@@ -278,6 +343,44 @@ void GufoServer::load(const std::string& model_name, const ModelInfo& model_info
     LOG(DEBUG, "Gufo") << "Model loaded on port " << get_backend_port() << std::endl;
 }
 
+void GufoServer::load_rerank(const std::string& model_name, const ModelInfo& model_info,
+                             const RecipeOptions& options) {
+    const std::string model_dir = model_info.resolved_path();
+    if (model_dir.empty()) {
+        throw std::runtime_error("Reranking model directory not found for checkpoint: " +
+                                 model_info.checkpoint());
+    }
+    const std::string gufo_args = options.get_option("gufo_args");
+    const ContainerPolicy* container = gufo::descriptor.container_for(kBackend);
+    device_type_ = DEVICE_GPU;
+    port_ = choose_port();
+
+    ServerCommand command;
+    command.program = container
+                          ? gufo::descriptor.binary
+                          : BackendUtils::get_backend_binary_path(*gufo::spec(), kBackend);
+    command.args = gufo::build_rerank_argv(model_name, model_dir,
+                                          container ? "0.0.0.0" : "127.0.0.1", port_,
+                                          gufo_args);
+    if (container) {
+        command.model_files = model_directory_files(model_dir);
+    }
+    command.port = port_;
+    command.ready_endpoint = "/ready";
+
+    const ProcessOutput output{(log_level_ == "info") || is_debug(), true};
+    std::unique_ptr<ServerProcess> process;
+    if (container) {
+        process = std::make_unique<ContainerProcess>(
+            output, gufo::descriptor.recipe, kBackend, model_name, *container,
+            BackendUtils::get_backend_image(gufo::descriptor.recipe, kBackend));
+    } else {
+        process = std::make_unique<NativeProcess>(output);
+    }
+    start_server(std::move(process), command);
+    LOG(DEBUG, "Gufo") << "Reranker loaded on port " << get_backend_port() << std::endl;
+}
+
 void GufoServer::unload() {
     stop_server();
 }
@@ -301,6 +404,10 @@ json GufoServer::completion(const json& request) {
 
 json GufoServer::responses(const json& request) {
     return forward_request("/v1/responses", with_served_model_name(request));
+}
+
+json GufoServer::reranking(const json& request) {
+    return forward_request("/v1/rerank", with_served_model_name(request));
 }
 
 void GufoServer::forward_streaming_request(const std::string& endpoint,
